@@ -43,8 +43,9 @@ class AesDecryptFusedTransformer extends Transformer {
 
   /// Built-in `keyId -> base64 raw AES key` map.
   ///
-  /// Mirrors the default of packages/core's `PUBLIC_URL_ENCRYPT_KEYS` remote
-  /// config so the SDK decrypts the same public assets out of the box. The
+  /// feed_util has no GrowthBook, so the SDK keeps a built-in key to decrypt
+  /// public assets out of the box (the apps read `PUBLIC_URL_ENCRYPT_KEYS` from
+  /// GrowthBook only). The
   /// backend rotates keys by publishing a new id; add the id/key here (or pass
   /// [encryptKeys]) when that happens.
   static const Map<String, String> defaultEncryptKeys = {

@@ -20,12 +20,15 @@ import 'src/model/livestream_page.dart';
 /// - `configure {trackerServers, trackerAuthToken?, trackerLabels?}` → null
 /// - `getLivestreamList {feedId, pageToken?, bustCache?}` → [LivestreamPage.toMap]
 /// - `getCoverImage {livestreamId}` → `Uint8List?`
-/// - `livestreamUrlContext` → `{frontendBase: String, query: String}` — the
-///   resolved frontend base plus the web-view query
-///   (`mdm=1&config=KEY:::VALUE&…`, one `config` per tracker remote-config
-///   override; never empty — `mdm=1` is always present). This context is
-///   deliberately OTP-free and may be cached natively; each facade appends the
-///   fresh OTP supplied to `buildLivestreamUrl`
+/// - `livestreamUrlContext` → `{frontendBase: String, query: String,
+///   fragment?: String}` — the resolved frontend base (query/fragment
+///   stripped), the web-view query (`sdk=1&…&config=KEY:::VALUE&…`: the
+///   base's other params, one `config` per tracker remote-config override,
+///   then the `FEATURE_AFFILIATE_MODE:::true` default when neither supplies
+///   that key; never empty — it always starts with `sdk=1`) and the base's
+///   fragment when it has one. This context is deliberately OTP-free and may
+///   be cached natively; each facade inserts the fresh OTP supplied to
+///   `buildLivestreamUrl` right after `sdk=1`
 ///
 /// And Dart → native (pushed by the SDK, not a host request):
 /// - `diagnosticLog {level, line}` → null — an already-sanitized structured

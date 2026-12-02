@@ -12,6 +12,8 @@ import 'use_case/measure_domain_tracker_resource_use_case.dart';
 
 /// Facade over the domain-tracker pipeline (spec §04) for consumers that just
 /// want domains — most notably feed_util's LivestreamSdk.
+/// Legacy use-case wrappers delegate to domain_tracker_kit. This facade keeps
+/// strict validation, live input-list ownership and the existing no-echo flow.
 ///
 /// Input: the caller's tracker parameters ([trackerServers], optional
 /// [resourceLabels]) plus a [repositoryFactory] backed by any Dio client
@@ -101,6 +103,7 @@ final class DomainTracker {
           processIdProvider: _processIdProvider,
         ),
         healthReporter: _healthReporter,
+        logger: _logger,
       ),
       labels: _resourceLabels,
       bestServersStore: _bestServersStore,

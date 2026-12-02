@@ -18,10 +18,16 @@ dependencies:
     git:
       url: https://github.com/swaglive/swag-feed-util-sdk.git
       path: feed_util
-      ref: v0.9.1
+      ref: v0.10.0
 ```
 
 Then resolve and analyze the host:
+
+The release contains three sibling packages: `feed_util`,
+`livestream_sdk_core`, and `domain_tracker_kit`. The Git dependency above
+resolves the sibling dependencies automatically. If using downloaded source
+ZIPs, extract all three packages from the same release into one parent
+directory, retaining their names and relative paths.
 
 ```sh
 flutter pub get

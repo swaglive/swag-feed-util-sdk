@@ -3,13 +3,11 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:dio/io.dart';
 import 'package:dio_cache_interceptor/dio_cache_interceptor.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:livestream_sdk_core/livestream_sdk_core.dart' as sdk_core;
 
 import 'diagnostics/feed_util_diagnostics.dart';
-import 'http/body_stall_timeout_adapter.dart';
 import 'http/request_timeouts_interceptor.dart';
 import 'livestream_sdk.dart';
 import 'livestream_sdk_exception.dart';
@@ -164,14 +162,26 @@ class LivestreamSdkImpl implements LivestreamSdk {
   }
 
   /// Implementation detail (not on [LivestreamSdk]): resolved frontend base
-  /// plus the fixed web-view query string (see [buildLivestreamWebQuery]),
+  /// (query and fragment stripped), the OTP-free web-view query (see
+  /// [buildLivestreamWebQuery]) and, when the base carries one, its fragment —
   /// handed to the native facade so its `buildLivestreamUrl` stays sync.
-  /// Both are constant for the SDK's lifetime once resolved.
+  /// All are constant for the SDK's lifetime once resolved.
   Future<Map<String, String>> livestreamUrlContext() async {
     final bases = await _resolveBases();
+    final frontend = bases.frontend;
     return {
-      'frontendBase': bases.frontend.toString(),
-      'query': buildLivestreamWebQuery(bases.remoteConfigOverrides),
+      'frontendBase': Uri(
+        scheme: frontend.scheme,
+        userInfo: frontend.userInfo,
+        host: frontend.host,
+        port: frontend.hasPort ? frontend.port : null,
+        path: frontend.path,
+      ).toString(),
+      'query': buildLivestreamWebQuery(
+        bases.remoteConfigOverrides,
+        baseQuery: frontend.query,
+      ),
+      if (frontend.hasFragment) 'fragment': frontend.fragment,
     };
   }
 
@@ -550,7 +560,8 @@ class LivestreamSdkImpl implements LivestreamSdk {
   /// 2026-07-17): `{frontendBase}/u/{username}/livestream?{query}` where the
   /// query carries the tracker's remote-config overrides — without them the
   /// web frontend loads against its default (blocked) domains and the page
-  /// fails to open in the field.
+  /// fails to open in the field. The frontend's own query (see
+  /// [buildLivestreamWebQuery]) and fragment are kept.
   ///
   /// The username is encoded: ? / # or / inside it would otherwise be read by
   /// Uri.resolve as query/fragment/path separators and corrupt the URL.
@@ -560,23 +571,40 @@ class LivestreamSdkImpl implements LivestreamSdk {
     required String otp,
     required Map<String, String> remoteConfigOverrides,
   }) {
+    // Resolving a relative path drops the base's query and fragment.
     final base = frontend
         .resolve('u/')
         .resolve('${Uri.encodeComponent(username)}/')
         .resolve('livestream');
-    final environmentQuery = buildLivestreamWebQuery(remoteConfigOverrides);
-    final configSuffix = environmentQuery.substring(_mdmQuery.length);
+    final environmentQuery = buildLivestreamWebQuery(
+      remoteConfigOverrides,
+      baseQuery: frontend.query,
+    );
+    final environmentSuffix = environmentQuery.substring(_sdkQuery.length);
     final query =
-        '$_mdmQuery&otp=${Uri.encodeQueryComponent(otp)}$configSuffix';
-    return '$base?$query';
+        '$_sdkQuery&otp=${Uri.encodeQueryComponent(otp)}$environmentSuffix';
+    final fragment = frontend.hasFragment ? '#${frontend.fragment}' : '';
+    return '$base?$query$fragment';
   }
 
-  static const String _mdmQuery = 'mdm=1';
+  /// SDK entry marker, aligned with the web SDK (affiliate-sdk #15). Unlike
+  /// `mdm=1` it does not enable the web app's MDM Safari payment redirect.
+  static const String _sdkQuery = 'sdk=1';
 
-  /// Builds the query string the livestream web page expects: the required
-  /// `mdm=1` flag, then one repeated `config` param per tracker remote-config
-  /// override, each valued `KEY:::VALUE`. Never empty. The query deliberately
-  /// stays OTP-free so native facades can cache it and append a fresh OTP for
+  /// Entry params the SDK owns; any copy in the frontend base is dropped so
+  /// the URL carries exactly one `sdk=1`, no `mdm`, and only the fresh OTP.
+  static const Set<String> _entryQueryKeys = {'mdm', 'sdk', 'otp'};
+
+  static const String _affiliateModeKey = 'FEATURE_AFFILIATE_MODE';
+
+  /// Builds the OTP-free query the livestream web page expects: `sdk=1`, the
+  /// frontend base's own params (minus [_entryQueryKeys], raw and in order),
+  /// then one repeated `config` param per tracker remote-config override,
+  /// each valued `KEY:::VALUE`. When neither the base nor the tracker supplies
+  /// `FEATURE_AFFILIATE_MODE` (any value, including false/0/empty), a final
+  /// `config=FEATURE_AFFILIATE_MODE:::true` opts into white-label mode, as the
+  /// web SDK 4.0.0 does. Never empty. The query deliberately stays OTP-free
+  /// so native facades can cache it and insert a fresh OTP after `sdk=1` for
   /// each room open.
   ///
   /// Values are form-encoded ([Uri.encodeQueryComponent]: space → `+`), then
@@ -588,18 +616,47 @@ class LivestreamSdkImpl implements LivestreamSdk {
   /// which keys the web frontend needs, and the tracker publishes them
   /// specifically for the resolved resources.
   static String buildLivestreamWebQuery(
-    Map<String, String> remoteConfigOverrides,
-  ) {
-    // mdm=1 is required for the web page to function (QA finding 2026-07-15).
+    Map<String, String> remoteConfigOverrides, {
+    String baseQuery = '',
+  }) {
     // Identity is carried by the per-open OTP in composeLivestreamUrl, not by
     // this cacheable environment query.
-    final buffer = StringBuffer(_mdmQuery);
-    for (final entry in remoteConfigOverrides.entries) {
-      buffer
-        ..write('&config=')
-        ..write(_encodeWebQueryValue('${entry.key}:::${entry.value}'));
+    final params = <String>[_sdkQuery];
+    var hasAffiliateMode = remoteConfigOverrides.containsKey(_affiliateModeKey);
+    for (final param in baseQuery.split('&')) {
+      if (param.isEmpty) continue;
+      final separator = param.indexOf('=');
+      final key = _decodeWebQueryValue(
+        separator < 0 ? param : param.substring(0, separator),
+      );
+      if (_entryQueryKeys.contains(key)) continue;
+      if (key == 'config' &&
+          separator >= 0 &&
+          _decodeWebQueryValue(
+            param.substring(separator + 1),
+          ).startsWith('$_affiliateModeKey:::')) {
+        hasAffiliateMode = true;
+      }
+      params.add(param);
     }
-    return buffer.toString();
+    for (final entry in remoteConfigOverrides.entries) {
+      params.add(
+        'config=${_encodeWebQueryValue('${entry.key}:::${entry.value}')}',
+      );
+    }
+    if (!hasAffiliateMode) {
+      params.add('config=$_affiliateModeKey:::true');
+    }
+    return params.join('&');
+  }
+
+  static String _decodeWebQueryValue(String value) {
+    try {
+      return Uri.decodeQueryComponent(value);
+    } on Object {
+      // Malformed escapes: compare the raw text rather than fail the build.
+      return value;
+    }
   }
 
   static String _encodeWebQueryValue(String value) => Uri.encodeQueryComponent(
@@ -808,9 +865,9 @@ class LivestreamSdkImpl implements LivestreamSdk {
   static const Duration defaultConnectTimeout = Duration(seconds: 10);
 
   /// Longest silence tolerated while receiving one response: the wait for
-  /// headers (Dio's own receiveTimeout) and, via [BodyStallTimeoutAdapter],
-  /// the gap between two body chunks. A slow-but-flowing cover download or
-  /// feed page is never cut off — only a dead stall is.
+  /// headers and the gap between two body chunks (Dio applies receiveTimeout
+  /// per chunk since 5.4.1). A slow-but-flowing cover download or feed page is
+  /// never cut off — only a dead stall is.
   @visibleForTesting
   static const Duration defaultReceiveTimeout = Duration(seconds: 30);
 
@@ -826,10 +883,6 @@ class LivestreamSdkImpl implements LivestreamSdk {
           receiveTimeout: defaultReceiveTimeout,
         ),
       )
-      // Dio's receiveTimeout stops at the response headers; this also bounds
-      // silence inside the body (per chunk), so a host that answers and then
-      // stalls mid-response fails instead of hanging.
-      ..httpClientAdapter = BodyStallTimeoutAdapter(IOHttpClientAdapter())
       // Transparently AES-decrypts any response whose X-Encrypted-* headers
       // say so (cover images), and behaves like the default transformer for
       // all plain traffic (tracker health checks, feed JSON) — so it's safe as

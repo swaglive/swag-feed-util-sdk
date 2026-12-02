@@ -5,7 +5,7 @@ description: 'Example external Flutter app consuming the feed_util Livestream SD
 publish_to: 'none'
 version: 1.0.0+1
 
-# Standalone release example.
+# Standalone release example. See ../../docs/flutter-integration.md.
 
 environment:
   sdk: ^3.8.0
@@ -15,7 +15,7 @@ dependencies:
     sdk: flutter
   cupertino_icons: ^1.0.8
 
-  # The SDK under test, resolved from the sibling source package.
+  # The SDK under test, resolved from the containing source package.
   feed_util:
     path: ../
 

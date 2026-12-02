@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.10.0  (2026-12-02, source a142c89ff)
+
+- Previous release source: `2e3f6cc7f9e692eb3504d2b22db290c8bb55bb21`; repository: unrecorded. Its commit range is unavailable in the current checkout.
+- Current source: `swaglive/swag-flutter` at `a142c89ff0e9bfb8a8dd6dc322c6a4c003acd82a`. Existing release history is retained; no initial release or cross-repository range is inferred.
+
 ## v0.9.1  (2026-09-16, source 2e3f6cc7)
 範例 App 修正:點卡片不再要求輸入 OTP(開發用預設值);Android 直播間頁面避開狀態列與導覽列。SDK 介面無變更。
 

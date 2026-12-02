@@ -72,7 +72,18 @@ Future<LivestreamPage> getLivestreamList(
 - Call after a successful feed request.
 - Pass an id returned by this SDK instance.
 - Pass a fresh, non-blank, single-use OTP for this room open.
-- Returns a self-contained URL that must be loaded unchanged.
+- Returns a self-contained URL that must be loaded unchanged, except for the
+  optional white-label override below.
+- The URL carries `sdk=1` (not `mdm=1`), so it does not enable the web app's
+  MDM Safari payment redirect.
+- White-label mode is on by default: when Swag's configuration does not set
+  `FEATURE_AFFILIATE_MODE`, the last query parameter is
+  `config=FEATURE_AFFILIATE_MODE:::true`. To open the regular interface, add
+  `config=FEATURE_AFFILIATE_MODE:::false` as the last query parameter of each
+  newly built URL. If the URL has a `#` fragment, insert it before the `#`, or
+  use a URL builder (Android `Uri.buildUpon().appendQueryParameter`, iOS
+  `URLComponents.queryItems`). The last non-empty value wins. An empty value
+  does not turn the mode off.
 - Throws `illegalState` before domains are resolved.
 - Throws `invalidArgument` for an empty/unknown id or blank OTP.
 - The SDK does not fetch, validate, store, refresh, or log the OTP.
@@ -186,7 +197,9 @@ Call only with an item id returned after initialization. Unknown/empty ids
 or a blank OTP return `INVALID_ARGUMENT`; OTP validation occurs before bridge
 or network work. Calling before initialization returns `ILLEGAL_STATE`. Java
 callbacks are delivered on the main thread. The supplied OTP is passed through
-without trimming and is query-encoded in the returned URL.
+without trimming and is query-encoded in the returned URL. The URL contract,
+including the white-label default and override, matches the Flutter
+`buildLivestreamUrl` above.
 
 ### `reportWebViewEvent`
 

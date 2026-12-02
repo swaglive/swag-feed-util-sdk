@@ -6,15 +6,18 @@ import 'package:dio/dio.dart';
 import '../http/time_profiling.dart';
 import '../model/domain_tracker_resource.dart';
 import '../repository/domain_tracker_repository.dart';
+import '../repository/domain_tracker_resource_status_probe.dart';
 import 'mapper/domain_tracker_resource_mapper.dart';
 import 'model/domain_tracker_resource_response.dart';
 
 /// Plain-Dio [DomainTrackerRepository] for consumers without packages/core
-/// (feed_util). Endpoint paths, health semantics, and error messages mirror
-/// webview-user-app's ApiDomainTrackerRepository — the injected [httpClient]
-/// must carry [TimeProfilingInterceptor] (rtt/ttfb depend on it) and the
-/// tracker auth interceptor.
-final class DioDomainTrackerRepository implements DomainTrackerRepository {
+/// (feed_util). Endpoint paths mirror webview-user-app's
+/// ApiDomainTrackerRepository; resource health reports the HTTP status so
+/// domain_tracker_kit owns the verdict. The injected [httpClient] must carry
+/// [TimeProfilingInterceptor] (rtt/ttfb depend on it) and the tracker auth
+/// interceptor.
+final class DioDomainTrackerRepository
+    implements DomainTrackerRepository, DomainTrackerResourceStatusProbe {
   DioDomainTrackerRepository({required this.host, required Dio httpClient})
     : _http = httpClient;
 
@@ -159,22 +162,77 @@ final class DioDomainTrackerRepository implements DomainTrackerRepository {
         ).toDomainTrackerResource(),
       );
 
+  /// Legacy record contract: completes only for 200/206, throws otherwise.
   @override
   Future<Health> checkResourceHealth({
     required Uri uri,
     required String httpMethod,
     int? rangeInBytes,
     Duration? maxMeasureDuration,
-  }) async {
-    final requestCompleter = Completer<Health>();
-    int receivedBytes = 0;
+  }) =>
+      probeResourceHealth(
+        uri: uri,
+        httpMethod: httpMethod,
+        rangeInBytes: rangeInBytes,
+        maxMeasureDuration: maxMeasureDuration,
+      ).then((health) {
+        final statusCode = health.statusCode;
+        if (statusCode != null && statusCode != 200 && statusCode != 206) {
+          throw Exception(
+            'Resource is not healthy ($statusCode) for $uri, eoLogUuid: ${health.eoLogUuid}, eoCacheStatus: ${health.eoCacheStatus}',
+          );
+        }
+        return (
+          fullyDownloaded: health.fullyDownloaded,
+          requestHeaders: health.requestHeaders,
+          responseHeaders: health.responseHeaders,
+          rtt: health.rtt,
+          ttfb: health.ttfb,
+          eoLogUuid: health.eoLogUuid,
+          eoCacheStatus: health.eoCacheStatus,
+          receivedBytes: health.receivedBytes,
+        );
+      });
+
+  /// Streams the body so the status is known once headers arrive: a partial
+  /// body never reaches the transformer, and a slow non-2xx answer still hands
+  /// its status to the kit before the time limit.
+  @override
+  Future<DomainTrackerHealth> probeResourceHealth({
+    required Uri uri,
+    required String httpMethod,
+    int? rangeInBytes,
+    Duration? maxMeasureDuration,
+  }) {
+    final requestCompleter = Completer<DomainTrackerHealth>();
+    final stopwatch = Stopwatch()..start();
+    var receivedBytes = 0;
+    Response<dynamic>? headersResponse;
+    StreamSubscription<List<int>>? body;
     Timer? timeoutTimer;
-    CancelToken cancelToken = CancelToken();
+    final cancelToken = CancelToken();
+
+    void finish(DomainTrackerHealth health) {
+      timeoutTimer?.cancel();
+      if (!requestCompleter.isCompleted) requestCompleter.complete(health);
+    }
+
+    void fail(Object error) {
+      timeoutTimer?.cancel();
+      if (!requestCompleter.isCompleted) {
+        requestCompleter.completeError(
+          Exception('Resource health check error for $uri, error: $error'),
+        );
+      }
+    }
 
     final options = RequestOptions(
       path: uri.toString(),
       method: httpMethod,
       headers: {if (rangeInBytes != null) 'Range': 'bytes=0-$rangeInBytes'},
+      responseType: ResponseType.stream,
+      // Every status reaches the kit, which owns the health verdict.
+      validateStatus: (_) => true,
       cancelToken: cancelToken,
       onReceiveProgress: (received, total) {
         receivedBytes = received;
@@ -182,103 +240,106 @@ final class DioDomainTrackerRepository implements DomainTrackerRepository {
     )..timeProfilingEnable = true;
 
     _http
-        .fetch(options)
+        .fetch<dynamic>(options)
         .then((response) {
-          timeoutTimer?.cancel();
-
-          final eoLogUuid = _firstHeaderValue(
-            response.headers,
-            _eoLogUuidHeader,
-          );
-          final eoCacheStatus = _firstHeaderValue(
-            response.headers,
-            _eoCacheStatusHeader,
-          );
-
-          /// 200: full response
-          /// 206: partial response
-          if (response.statusCode == 200 || response.statusCode == 206) {
-            if (!requestCompleter.isCompleted) {
-              requestCompleter.complete((
-                fullyDownloaded: true,
-                requestHeaders: response.requestOptions.headers,
-                responseHeaders: response.headers.map,
-                rtt: response.requestOptions.rtt,
-                ttfb: response
-                    .requestOptions
-                    .ttfb, // From TimeProfilingInterceptor
-                eoLogUuid: eoLogUuid,
-                eoCacheStatus: eoCacheStatus,
-                receivedBytes: receivedBytes,
-              ));
-            }
+          final data = response.data;
+          if (requestCompleter.isCompleted) {
+            if (data is ResponseBody) _discard(data);
             return;
           }
-          if (!requestCompleter.isCompleted) {
-            requestCompleter.completeError(
-              Exception(
-                'Resource is not healthy (${response.statusCode}) for $uri, eoLogUuid: $eoLogUuid, eoCacheStatus: $eoCacheStatus',
+          headersResponse = response;
+          final statusCode = response.statusCode;
+          final isSuccess =
+              statusCode != null && statusCode >= 200 && statusCode < 300;
+          if (!isSuccess || data is! ResponseBody) {
+            // A non-2xx status is the verdict on its own; its body is not
+            // measured.
+            if (data is ResponseBody) _discard(data);
+            finish(
+              _resourceHealth(
+                response,
+                fullyDownloaded: true,
+                receivedBytes: receivedBytes,
+                rtt: stopwatch.elapsed,
               ),
             );
-          }
-        })
-        .catchError((Object e) {
-          timeoutTimer?.cancel();
-
-          if (e is DioException) {
-            final eoLogUuid = _firstHeaderValue(
-              e.response?.headers,
-              _eoLogUuidHeader,
-            );
-            final eoCacheStatus = _firstHeaderValue(
-              e.response?.headers,
-              _eoCacheStatusHeader,
-            );
-            if (!requestCompleter.isCompleted) {
-              requestCompleter.completeError(
-                Exception(
-                  'Resource is not healthy (${e.response?.statusCode}) for $uri, eoLogUuid: $eoLogUuid, eoCacheStatus: $eoCacheStatus, error: ${e.error}',
-                ),
-              );
-            }
             return;
           }
-          if (!requestCompleter.isCompleted) {
-            requestCompleter.completeError(
-              Exception('Resource health check error for $uri, error: $e'),
-            );
-          }
+          body = data.stream.listen(
+            (_) {},
+            onDone: () => finish(
+              _resourceHealth(
+                response,
+                fullyDownloaded: true,
+                receivedBytes: receivedBytes,
+                rtt: stopwatch.elapsed,
+              ),
+            ),
+            onError: fail,
+            cancelOnError: true,
+          );
+        })
+        .catchError((Object error) {
+          fail(error);
         });
 
     if (maxMeasureDuration != null) {
       timeoutTimer = Timer(maxMeasureDuration, () {
         cancelToken.cancel();
-
+        body?.cancel();
+        if (requestCompleter.isCompleted) return;
         if (receivedBytes > 0) {
-          if (!requestCompleter.isCompleted) {
-            requestCompleter.complete((
-              fullyDownloaded: false,
-              requestHeaders: options.headers,
-              responseHeaders: null,
-              rtt: null,
-              ttfb: null, // No TTFB for timeout case
-              eoLogUuid: null,
-              eoCacheStatus: null,
-              receivedBytes: receivedBytes,
-            ));
-          }
+          final response = headersResponse;
+          requestCompleter.complete(
+            response == null
+                ? DomainTrackerHealth(
+                    fullyDownloaded: false,
+                    requestHeaders: options.headers,
+                    receivedBytes: receivedBytes,
+                  )
+                : _resourceHealth(
+                    response,
+                    fullyDownloaded: false,
+                    receivedBytes: receivedBytes,
+                  ),
+          );
         } else {
-          if (!requestCompleter.isCompleted) {
-            requestCompleter.completeError(
-              Exception(
-                'Resource is not healthy because it failed to download any data in the time limit',
-              ),
-            );
-          }
+          final response = headersResponse;
+          final received = response == null
+              ? ''
+              : ' (${response.statusCode}), eoLogUuid: ${_firstHeaderValue(response.headers, _eoLogUuidHeader)}, eoCacheStatus: ${_firstHeaderValue(response.headers, _eoCacheStatusHeader)}';
+          requestCompleter.completeError(
+            Exception(
+              'Resource is not healthy because it failed to download any data in the time limit$received',
+            ),
+          );
         }
       });
     }
 
     return requestCompleter.future;
   }
+
+  /// Cancelling the only subscription releases the connection.
+  static void _discard(ResponseBody body) =>
+      unawaited(body.stream.listen(null).cancel());
+
+  /// [rtt] spans the whole download; the interceptor's rtt stops at headers
+  /// for a streamed response.
+  static DomainTrackerHealth _resourceHealth(
+    Response<dynamic> response, {
+    required bool fullyDownloaded,
+    required int receivedBytes,
+    Duration? rtt,
+  }) => DomainTrackerHealth(
+    fullyDownloaded: fullyDownloaded,
+    statusCode: response.statusCode,
+    requestHeaders: response.requestOptions.headers,
+    responseHeaders: response.headers.map,
+    rtt: rtt,
+    ttfb: response.requestOptions.ttfb, // From TimeProfilingInterceptor
+    eoLogUuid: _firstHeaderValue(response.headers, _eoLogUuidHeader),
+    eoCacheStatus: _firstHeaderValue(response.headers, _eoCacheStatusHeader),
+    receivedBytes: receivedBytes,
+  );
 }

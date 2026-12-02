@@ -1,9 +1,11 @@
-/// Pure-Dart domain-tracker core (GENP-3261 WS-A).
+/// Pure-Dart domain-tracker compatibility APIs and livestream feed services.
 ///
 /// Shared by the user apps (which plug in their HttpRequestable-based
 /// repository, log_kit, SharedPreferenceService and debug manager through the
 /// ports) and by feed_util's Livestream SDK (which uses
 /// [DioDomainTrackerRepository] with an injected Dio and the no-op defaults).
+/// Tracker models/algorithms are owned by domain_tracker_kit; the historical
+/// record repository, logger, reporter and use-case signatures remain available.
 library;
 
 export 'src/data/dio_domain_tracker_repository.dart';
@@ -23,6 +25,7 @@ export 'src/port/domain_tracker_best_servers_store.dart';
 export 'src/port/domain_tracker_health_reporter.dart';
 export 'src/port/domain_tracker_logger.dart';
 export 'src/repository/domain_tracker_repository.dart';
+export 'src/repository/domain_tracker_resource_status_probe.dart';
 export 'src/use_case/fetch_domain_tracker_server_echo_use_case.dart';
 export 'src/use_case/find_domain_tracker_best_resource_use_case.dart';
 export 'src/use_case/find_domain_tracker_resource_use_case.dart';
